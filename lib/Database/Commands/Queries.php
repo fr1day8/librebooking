@@ -1004,7 +1004,7 @@ class Queries
     public const LOCK_RESERVATION_INSTANCES =
         'SELECT i.`reservation_instance_id`, i.`series_id`, i.`credit_count`, s.`owner_id`, s.`status_id`
          FROM `reservation_instances` i JOIN `reservation_series` s ON s.`series_id` = i.`series_id`
-         WHERE i.`reservation_instance_id` IN (@reservationid)
+         WHERE i.`reservation_instance_id` IN (@reservationid) OR i.`series_id` = @seriesid
          ORDER BY i.`reservation_instance_id` FOR UPDATE';
 
     public const REMOVE_RESERVATION_ACCESSORY =

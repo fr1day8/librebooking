@@ -76,7 +76,10 @@ class ReservationRepository implements IReservationRepository
         $originalSeriesId = $reservationSeries->SeriesId();
         try {
             $database->Transaction(function () use ($reservationSeries, $removedInstances): void {
-                $this->LockAffectedInstances(series: $reservationSeries, removedInstances: $removedInstances);
+                $this->LockAffectedInstances(
+                    series: $reservationSeries,
+                    instances: [...$reservationSeries->Instances(), ...$removedInstances]
+                );
                 $this->UpdateSeries(reservationSeries: $reservationSeries, refundRemovedInstances: true);
             });
         } catch (Throwable $exception) {
@@ -95,27 +98,31 @@ class ReservationRepository implements IReservationRepository
         }
     }
 
-    /** @param Reservation[] $removedInstances */
-    private function LockAffectedInstances(ExistingReservationSeries $series, array $removedInstances): void
+    /** @param Reservation[] $instances */
+    private function LockAffectedInstances(ExistingReservationSeries $series, array $instances, bool $wholeSeries = false): void
     {
         $originalCredits = [];
-        foreach ([...$series->Instances(), ...$removedInstances] as $instance) {
+        foreach ($instances as $instance) {
             if (!$instance->IsNew()) {
-                $originalCredits[(int)$instance->ReservationId()] = (float)$instance->GetCreditsConsumed();
+                $originalCredits[(int)$instance->ReservationId()] = (float)$instance->GetStoredCreditsConsumed();
             }
         }
 
         $database = ServiceLocator::GetDatabase();
-        $reader = $database->Query(new LockReservationInstancesCommand(array_keys($originalCredits)));
+        $reader = $database->Query(new LockReservationInstancesCommand(
+            reservationIds: array_keys($originalCredits),
+            wholeSeriesId: $wholeSeries ? (int)$series->SeriesId() : null
+        ));
         try {
             if ($reader->NumRows() !== count($originalCredits)) {
                 throw new RuntimeException('Reservation series changed before the update could be saved.');
             }
             while ($row = $reader->GetRow()) {
+                $instanceId = (int)$row[ColumnNames::RESERVATION_INSTANCE_ID];
                 if ((int)$row[ColumnNames::RESERVATION_SERIES_ID] !== (int)$series->SeriesId()
                     || (int)$row[ColumnNames::RESERVATION_OWNER] !== (int)$series->OriginalUserId()
                     || (int)$row[ColumnNames::RESERVATION_STATUS] === ReservationStatus::Deleted
-                    || (float)$row[ColumnNames::CREDIT_COUNT] !== $originalCredits[(int)$row[ColumnNames::RESERVATION_INSTANCE_ID]]) {
+                    || (float)$row[ColumnNames::CREDIT_COUNT] !== ($originalCredits[$instanceId] ?? null)) {
                     throw new RuntimeException('Reservation series changed before the update could be saved.');
                 }
             }
@@ -304,22 +311,39 @@ class ReservationRepository implements IReservationRepository
 
     public function Delete(ExistingReservationSeries $existingReservationSeries)
     {
-        $database = ServiceLocator::GetDatabase();
-
-        //        $creditAdjustment = 0 - $existingReservationSeries->GetCreditsConsumed();
-        //		$creditAdjustment = $existingReservationSeries->GetCreditsRequired() - $existingReservationSeries->GetOriginalCreditsConsumed();
-        $creditAdjustment = 0 - $existingReservationSeries->GetUnusedCreditBalance();
-        if ($creditAdjustment != 0) {
-            Log::Debug('CREDITS - Reservation delete adjusting credits for user %s by %s', $existingReservationSeries->UserId(), $creditAdjustment);
-
-            try {
-                $adjustCreditsCommand = new AdjustUserCreditsCommand($existingReservationSeries->UserId(), $creditAdjustment, Resources::GetInstance()->GetString('ReservationDeletedLog', $existingReservationSeries->CurrentInstance()->ReferenceNumber()));
-                $database->Execute($adjustCreditsCommand);
-            } catch (Exception $ex) {
+        $wholeSeries = false;
+        $instances = [];
+        foreach ($existingReservationSeries->GetEvents() as $event) {
+            if ($event instanceof SeriesDeletedEvent) {
+                $wholeSeries = true;
+                $instances = $existingReservationSeries->_Instances();
+                break;
+            }
+            if ($event instanceof InstanceRemovedEvent) {
+                $instances[] = $event->Instance();
             }
         }
 
-        $this->ExecuteEvents($existingReservationSeries);
+        $database = ServiceLocator::GetDatabase();
+        $database->Transaction(function () use ($database, $existingReservationSeries, $instances, $wholeSeries): void {
+            if ($instances !== []) {
+                $this->LockAffectedInstances(series: $existingReservationSeries, instances: $instances, wholeSeries: $wholeSeries);
+            }
+            $this->ExecuteEvents($existingReservationSeries);
+
+            $creditAdjustment = -$existingReservationSeries->GetUnusedCreditBalance();
+            if ($creditAdjustment != 0) {
+                Log::Debug('CREDITS - Reservation delete adjusting credits for user %s by %s', $existingReservationSeries->UserId(), $creditAdjustment);
+                $database->Execute(new AdjustUserCreditsCommand(
+                    userId: $existingReservationSeries->UserId(),
+                    creditsToDeduct: $creditAdjustment,
+                    note: Resources::GetInstance()->GetString(
+                        key: 'ReservationDeletedLog',
+                        args: $existingReservationSeries->CurrentInstance()->ReferenceNumber()
+                    )
+                ));
+            }
+        });
     }
 
     private function ExecuteEvents(ExistingReservationSeries $existingReservationSeries, bool $refundRemovedInstances = false)
