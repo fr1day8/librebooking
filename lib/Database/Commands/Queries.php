@@ -1001,6 +1001,12 @@ class Queries
 
     public const REMOVE_LEGACY_PASSWORD = 'UPDATE `users` SET `legacypassword` = null WHERE `user_id` = @user_id';
 
+    public const LOCK_RESERVATION_INSTANCES =
+        'SELECT i.`reservation_instance_id`, i.`series_id`, i.`credit_count`, s.`owner_id`, s.`status_id`
+         FROM `reservation_instances` i JOIN `reservation_series` s ON s.`series_id` = i.`series_id`
+         WHERE i.`reservation_instance_id` IN (@reservationid)
+         ORDER BY i.`reservation_instance_id` FOR UPDATE';
+
     public const REMOVE_RESERVATION_ACCESSORY =
         'DELETE FROM `reservation_accessories` WHERE `accessory_id` = @accessoryid AND `series_id` = @seriesid';
 
@@ -1009,6 +1015,9 @@ class Queries
 
     public const REMOVE_RESERVATION_INSTANCE =
         'DELETE FROM `reservation_instances` WHERE `reference_number` = @referenceNumber';
+
+    public const REMOVE_RESERVATION_INSTANCE_BY_ID =
+        'DELETE FROM `reservation_instances` WHERE `reservation_instance_id` = @reservationid';
 
     public const REMOVE_RESERVATION_GUEST =
         'DELETE FROM `reservation_guests` WHERE `reservation_instance_id` = @reservationid AND `email` = @email';
