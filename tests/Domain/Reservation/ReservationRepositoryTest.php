@@ -842,10 +842,13 @@ class ReservationRepositoryTest extends TestBase
         $this->db->_ExpectedInsertIds[] = $newInstanceId2;
         $this->db->_ExpectedAffectedRows = 1;
         $originalInstances = [$currentInstance, $existingInstance1, $existingInstance2, $removedInstance1, $removedInstance2];
-        $this->db->SetRows(array_map(
-            callback: fn (Reservation $instance) => $this->lockedInstanceRow(series: $existingReservation, instance: $instance),
-            array: $originalInstances
-        ));
+        $this->db->SetRow(
+            readerCount: 1,
+            rows: array_map(
+                callback: fn (Reservation $instance) => $this->lockedInstanceRow(series: $existingReservation, instance: $instance),
+                array: $originalInstances
+            )
+        );
 
         $this->repository->Update($existingReservation);
 
@@ -880,8 +883,9 @@ class ReservationRepositoryTest extends TestBase
             callback: static fn (Reservation $instance) => $instance->ReservationId(),
             array: $originalInstances
         ));
-        $this->assertEquals($lockCommand, $this->db->_Commands[0]);
-        $this->assertEquals($addNewSeriesCommand, $this->db->_Commands[1]);
+        $this->assertEquals(new LockCreditOwnersCommand([$userId]), $this->db->_Commands[0]);
+        $this->assertEquals($lockCommand, $this->db->_Commands[1]);
+        $this->assertEquals($addNewSeriesCommand, $this->db->_Commands[2]);
 
         $commands = $this->db->GetCommandsOfType('UpdateReservationCommand');
         $this->assertEquals(3, count($commands));
@@ -941,7 +945,7 @@ class ReservationRepositoryTest extends TestBase
         $series->WithId($seriesId);
         $series->Delete($deletedBy);
         $series->WithUnusedCreditBalance(10);
-        $this->db->SetRows([$this->lockedInstanceRow(series: $series, instance: $series->CurrentInstance())]);
+        $this->db->SetRow(readerCount: 1, rows: [$this->lockedInstanceRow(series: $series, instance: $series->CurrentInstance())]);
 
         $this->repository->Delete($series);
 
@@ -949,7 +953,10 @@ class ReservationRepositoryTest extends TestBase
         $deleteSeriesCommand = new DeleteSeriesCommand($series->SeriesId(), Date::Now(), $deletedBy->UserId);
         $adjustCreditsCommand = new AdjustUserCreditsCommand($series->UserId(), -10, 'ReservationDeletedLog' . $series->CurrentInstance()->ReferenceNumber());
 
-        $this->assertEquals([$lockCommand, $deleteSeriesCommand, $adjustCreditsCommand], $this->db->_Commands);
+        $this->assertEquals(
+            [new LockCreditOwnersCommand([(int)$series->UserId()]), $lockCommand, $deleteSeriesCommand, $adjustCreditsCommand],
+            $this->db->_Commands
+        );
     }
 
     public function testDeleteInstances()
@@ -963,7 +970,7 @@ class ReservationRepositoryTest extends TestBase
         $builder->WithEvent(new InstanceRemovedEvent($instance2, $builder->series));
         $series = $builder->BuildTestVersion();
         $series->WithId($seriesId);
-        $this->db->SetRows([
+        $this->db->SetRow(readerCount: 1, rows: [
             $this->lockedInstanceRow(series: $series, instance: $instance1),
             $this->lockedInstanceRow(series: $series, instance: $instance2),
         ]);
@@ -974,8 +981,9 @@ class ReservationRepositoryTest extends TestBase
         $deleteInstance1 = new RemoveReservationCommand($instance1->ReferenceNumber());
         $deleteInstance2 = new RemoveReservationCommand($instance2->ReferenceNumber());
 
-        $this->assertCount(3, $this->db->_Commands);
-        $this->assertEquals($lockCommand, $this->db->_Commands[0]);
+        $this->assertCount(4, $this->db->_Commands);
+        $this->assertEquals(new LockCreditOwnersCommand([(int)$series->UserId()]), $this->db->_Commands[0]);
+        $this->assertEquals($lockCommand, $this->db->_Commands[1]);
         $this->assertTrue(in_array($deleteInstance1, $this->db->_Commands));
         $this->assertTrue(in_array($deleteInstance2, $this->db->_Commands));
     }

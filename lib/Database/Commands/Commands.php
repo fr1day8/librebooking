@@ -197,6 +197,16 @@ class AddGroupRoleCommand extends SqlCommand
     }
 }
 
+class LockCreditOwnersCommand extends SqlCommand
+{
+    /** @param int[] $userIds */
+    public function __construct(array $userIds)
+    {
+        parent::__construct(Queries::LOCK_CREDIT_OWNERS);
+        $this->AddParameter(new Parameter(name: ParameterNames::USER_ID, value: $userIds));
+    }
+}
+
 class AdjustUserCreditsCommand extends SqlCommand
 {
     public function __construct($userId, $creditsToDeduct, $note)

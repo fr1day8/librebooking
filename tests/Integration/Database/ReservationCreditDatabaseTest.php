@@ -462,6 +462,77 @@ class ReservationCreditDatabaseTest extends DatabaseTestCase
         $this->assertBalance(owner: $this->owner, balance: 8.0, adjustments: 2);
     }
 
+    /** @return array<string, array{string, bool}> */
+    public static function transactionalRefunds(): array
+    {
+        return [
+            'cancel one booking' => [SeriesUpdateScope::ThisInstance, true],
+            'cancel the whole series' => [SeriesUpdateScope::FullSeries, true],
+            'skip a future conflict' => [SeriesUpdateScope::FutureInstances, false],
+            'skip a conflict with all instances' => [SeriesUpdateScope::FullSeries, false],
+        ];
+    }
+
+    #[DataProvider('transactionalRefunds')]
+    public function testCreditOwnerIsLockedBeforeReservationRows(string $scope, bool $cancel): void
+    {
+        [, $second, $third] = $this->bookWeekly();
+        if (!$cancel) {
+            $other = $this->createUser();
+            $this->book(owner: $other, duration: $this->slot(day: self::THIRD, hour: 17), repeat: new RepeatNone());
+        }
+
+        $database = new class (
+            connection: $this->database->Connection,
+            observer: $this->realDatabase(),
+            ownerId: (int)$this->owner->UserId
+        ) extends Database {
+            public ?int $unlockedOwnerRows = null;
+
+            public function __construct(IDbConnection $connection, private readonly Database $observer, private readonly int $ownerId)
+            {
+                parent::__construct($connection);
+            }
+
+            public function Query(ISqlCommand $command)
+            {
+                if ($command instanceof LockReservationInstancesCommand) {
+                    $this->observer->Transaction(function (): void {
+                        $reader = $this->observer->Query(new AdHocCommand(
+                            "SELECT user_id FROM users WHERE user_id = {$this->ownerId} FOR UPDATE SKIP LOCKED"
+                        ));
+                        $this->unlockedOwnerRows = $reader->NumRows();
+                        $reader->Free();
+                    });
+                }
+                return parent::Query($command);
+            }
+        };
+
+        ServiceLocator::SetDatabase($database);
+        try {
+            if ($cancel) {
+                $series = $this->reservations->LoadByReferenceNumber($third);
+                $series->ApplyChangesTo($scope);
+                $series->Delete($this->owner);
+                $this->reservations->Delete($series);
+            } else {
+                $series = $this->edit(reference: $second, scope: $scope, hour: 17);
+                $this->assertTrue($this->handler->Handle(reservationSeries: $series, view: $this->skipConflicts()));
+            }
+        } finally {
+            ServiceLocator::SetDatabase($this->database);
+        }
+
+        $this->assertSame(0, $database->unlockedOwnerRows, 'The other connection must skip the locked credit owner');
+        $this->assertNull($this->reservations->LoadByReferenceNumber($third));
+        $this->assertBalance(
+            owner: $this->owner,
+            balance: $cancel && $scope === SeriesUpdateScope::FullSeries ? 10.0 : 8.0,
+            adjustments: 2
+        );
+    }
+
     private function useOversizedCreditNote(string $failedCreditNote): void
     {
         Resources::SetInstance(new class ($failedCreditNote) extends FakeResources {

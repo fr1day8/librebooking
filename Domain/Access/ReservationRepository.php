@@ -78,6 +78,7 @@ class ReservationRepository implements IReservationRepository
         $originalSeriesId = $reservationSeries->SeriesId();
         try {
             $database->Transaction(function () use ($reservationSeries, $removedInstances, $wholeSeries): void {
+                $this->LockCreditOwners([(int)$reservationSeries->OriginalUserId(), (int)$reservationSeries->UserId()]);
                 $retainedInstances = $wholeSeries ? $reservationSeries->_Instances() : $reservationSeries->Instances();
                 $refundableCredits = $this->LockAffectedInstances(
                     series: $reservationSeries,
@@ -103,6 +104,14 @@ class ReservationRepository implements IReservationRepository
                 (new AttachmentRemovedCommand($event))->Execute($database);
             }
         }
+    }
+
+    /** @param int[] $userIds */
+    private function LockCreditOwners(array $userIds): void
+    {
+        // Acquire exclusive locks before acquiring booking locks or writing the credit ledger.
+        $database = ServiceLocator::GetDatabase();
+        $database->Query(new LockCreditOwnersCommand(array_values(array_unique($userIds))))->Free();
     }
 
     /**
@@ -352,6 +361,7 @@ class ReservationRepository implements IReservationRepository
 
         $database = ServiceLocator::GetDatabase();
         $database->Transaction(function () use ($database, $existingReservationSeries, $instances, $wholeSeries): void {
+            $this->LockCreditOwners([(int)$existingReservationSeries->UserId()]);
             if ($instances !== []) {
                 $this->LockAffectedInstances(series: $existingReservationSeries, instances: $instances, wholeSeries: $wholeSeries);
             }
