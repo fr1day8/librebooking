@@ -14,6 +14,17 @@ class ReservationSeries
      * @var int
      */
     protected $seriesId;
+    private bool $checkLockedCreditBalance = false;
+
+    public function RequireSufficientCredits(): void
+    {
+        $this->checkLockedCreditBalance = true;
+    }
+
+    public function RequiresSufficientCredits(): bool
+    {
+        return $this->checkLockedCreditBalance;
+    }
 
     /**
      * @return int

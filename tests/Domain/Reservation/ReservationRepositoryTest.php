@@ -54,8 +54,8 @@ class ReservationRepositoryTest extends TestBase
 
         $attachmentId = 499;
         $this->db->_ExpectedInsertIds[0] = $seriesId;
-        $this->db->_ExpectedInsertIds[1] = $attachmentId;
-        $this->db->_ExpectedInsertIds[2] = $reservationId;
+        $this->db->_ExpectedInsertIds[1] = $reservationId;
+        $this->db->_ExpectedInsertIds[2] = $attachmentId;
 
         $userSession = new FakeUserSession();
 
@@ -141,10 +141,11 @@ class ReservationRepositoryTest extends TestBase
             $attachment->FileExtension(),
             $seriesId
         );
-        $this->assertEquals(12, count($this->db->_Commands));
+        $this->assertEquals(13, count($this->db->_Commands));
 
-        $this->assertEquals($insertReservationSeries, $this->db->_Commands[0]);
-        $this->assertEquals($insertReservationResource, $this->db->_Commands[1]);
+        $this->assertEquals(new LockCreditOwnersCommand([$userId, ...$participantIds, ...$inviteeIds]), $this->db->_Commands[0]);
+        $this->assertEquals($insertReservationSeries, $this->db->_Commands[1]);
+        $this->assertEquals($insertReservationResource, $this->db->_Commands[2]);
         $this->assertTrue($this->db->ContainsCommand($insertReservation));
         $this->assertTrue($this->db->ContainsCommand($insertReservationUser));
         $this->assertTrue($this->db->ContainsCommand($insertParticipant1));
