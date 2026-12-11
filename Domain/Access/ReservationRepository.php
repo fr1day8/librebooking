@@ -362,12 +362,13 @@ class ReservationRepository implements IReservationRepository
         $database = ServiceLocator::GetDatabase();
         $database->Transaction(function () use ($database, $existingReservationSeries, $instances, $wholeSeries): void {
             $this->LockCreditOwners([(int)$existingReservationSeries->UserId()]);
+            $refundableCredits = [];
             if ($instances !== []) {
-                $this->LockAffectedInstances(series: $existingReservationSeries, instances: $instances, wholeSeries: $wholeSeries);
+                $refundableCredits = $this->LockAffectedInstances(series: $existingReservationSeries, instances: $instances, wholeSeries: $wholeSeries);
             }
             $this->ExecuteEvents($existingReservationSeries);
 
-            $creditAdjustment = -$existingReservationSeries->GetUnusedCreditBalance();
+            $creditAdjustment = -array_sum($refundableCredits);
             if ($creditAdjustment != 0) {
                 Log::Debug('CREDITS - Reservation delete adjusting credits for user %s by %s', $existingReservationSeries->UserId(), $creditAdjustment);
                 $database->Execute(new AdjustUserCreditsCommand(

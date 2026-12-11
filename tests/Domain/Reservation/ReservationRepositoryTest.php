@@ -938,13 +938,17 @@ class ReservationRepositoryTest extends TestBase
         $seriesId = 981;
         $instanceId = 101;
 
+        $start = Date::Now();
+        $instance = new TestReservation(
+            reservationDate: new DateRange(begin: $start, end: $start->AddHours(1)),
+            reservationId: $instanceId
+        );
+        $instance->WithCreditsConsumed(10);
         $builder = new ExistingReservationSeriesBuilder();
-        $builder->WithCurrentInstance(new TestReservation(reservationId: $instanceId));
+        $builder->WithCurrentInstance($instance);
         $series = $builder->BuildTestVersion();
-        $series->TestSetCreditsConsumed(10);
         $series->WithId($seriesId);
         $series->Delete($deletedBy);
-        $series->WithUnusedCreditBalance(10);
         $this->db->SetRow(readerCount: 1, rows: [$this->lockedInstanceRow(series: $series, instance: $series->CurrentInstance())]);
 
         $this->repository->Delete($series);

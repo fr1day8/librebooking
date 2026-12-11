@@ -255,6 +255,52 @@ class ReservationCreditDatabaseTest extends DatabaseTestCase
     }
 
     #[DataProvider('cancellationScopes')]
+    public function testCancellationRefundUsesTheTimeAfterAcquiringTheOwnerLock(string $scope): void
+    {
+        [$first, $second, $third] = $this->bookWeekly();
+        $this->owner->IsAdmin = true;
+        $end = $this->slot(day: self::SECOND, hour: 16)->GetEnd();
+        Date::_SetNow(Date::Parse(dateString: self::SECOND . ' 16:59:59', timezone: self::TIMEZONE));
+        $cancellation = $this->reservations->LoadByReferenceNumber($second);
+        $cancellation->ApplyChangesTo($scope);
+        $cancellation->Delete($this->owner);
+
+        $database = new class (connection: $this->database->Connection, end: $end) extends Database {
+            public function __construct(IDbConnection $connection, private readonly Date $end)
+            {
+                parent::__construct($connection);
+            }
+
+            public function Query(ISqlCommand $command)
+            {
+                $reader = parent::Query($command);
+                if ($command instanceof LockCreditOwnersCommand) {
+                    // Simulate the booking ending while the cancellation waits for this lock.
+                    Date::_SetNow($this->end);
+                }
+                return $reader;
+            }
+        };
+        ServiceLocator::SetDatabase($database);
+        try {
+            $this->reservations->Delete($cancellation);
+        } finally {
+            ServiceLocator::SetDatabase($this->database);
+        }
+
+        $this->assertNull($this->reservations->LoadByReferenceNumber($second));
+        if ($scope === SeriesUpdateScope::FullSeries) {
+            $this->assertNull($this->reservations->LoadByReferenceNumber($first));
+            $this->assertNull($this->reservations->LoadByReferenceNumber($third));
+            $this->assertBalance(owner: $this->owner, balance: 8.0, adjustments: 2);
+        } else {
+            $this->assertSlot(reference: $first, slot: $this->slot(day: self::FIRST, hour: 16), credits: 0);
+            $this->assertSlot(reference: $third, slot: $this->slot(day: self::THIRD, hour: 16));
+            $this->assertBalance(owner: $this->owner, balance: 7.0, adjustments: 1);
+        }
+    }
+
+    #[DataProvider('cancellationScopes')]
     public function testStaleCancellationDoesNotRefundASkippedOccurrenceAgain(string $scope): void
     {
         [$first, $second, $third] = $this->bookWeekly();
