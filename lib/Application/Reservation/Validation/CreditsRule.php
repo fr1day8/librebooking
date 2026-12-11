@@ -41,7 +41,7 @@ class CreditsRule implements IReservationValidationRule
         );
 
         $valid = round(num: $creditsRequired - $creditsConsumedByThisReservation, precision: Reservation::CREDIT_PRECISION) <= $userCredits;
-        if ($valid && $reservationSeries instanceof ExistingReservationSeries) {
+        if ($valid && $reservationSeries instanceof ReservationSeries) {
             $reservationSeries->RequireSufficientCredits();
         }
         return new ReservationRuleResult(

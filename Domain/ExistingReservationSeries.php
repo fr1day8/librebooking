@@ -887,18 +887,6 @@ class ExistingReservationSeries extends ReservationSeries
         return array_sum($consumed);
     }
 
-    private bool $checkLockedCreditBalance = false;
-
-    public function RequireSufficientCredits(): void
-    {
-        $this->checkLockedCreditBalance = true;
-    }
-
-    public function RequiresSufficientCredits(): bool
-    {
-        return $this->checkLockedCreditBalance;
-    }
-
     /**
      * @var float
      */

@@ -44,6 +44,11 @@ class ReservationRepository implements IReservationRepository
 
     public function Add(ReservationSeries $reservationSeries)
     {
+        if ($reservationSeries->GetCreditsRequired() != 0) {
+            $this->AddWithCredits($reservationSeries);
+            return;
+        }
+
         $database = ServiceLocator::GetDatabase();
 
         $seriesId = $this->InsertSeries($reservationSeries);
@@ -55,6 +60,73 @@ class ReservationRepository implements IReservationRepository
         foreach ($instances as $reservation) {
             $command = new InstanceAddedEventCommand($reservation, $reservationSeries);
             $command->Execute($database);
+        }
+    }
+
+    private function AddWithCredits(ReservationSeries $series): void
+    {
+        $database = ServiceLocator::GetDatabase();
+        $fileSystem = ServiceLocator::GetFileSystem();
+        $originalSeriesId = $series->SeriesId();
+        $attachmentWrites = [];
+        try {
+            $database->Transaction(function () use ($database, $fileSystem, $series, &$attachmentWrites): void {
+                $ownerId = (int)$series->UserId();
+                $instances = $series->Instances();
+                $balances = $this->LockUsersForReservationWrite(ownerIds: [$ownerId], instances: $instances);
+                $lockedAt = Date::Now();
+                $requiredCredits = [];
+                foreach ($instances as $instance) {
+                    $requiredCredits[$instance->ReferenceNumber()] = round(
+                        num: (float)$instance->GetCreditsRequired($lockedAt),
+                        precision: Reservation::CREDIT_PRECISION
+                    );
+                }
+                $required = round(num: array_sum($requiredCredits), precision: Reservation::CREDIT_PRECISION);
+                $balance = $balances[$ownerId] ?? 0.0;
+                if ($series->RequiresSufficientCredits() && $required > 0 && $required > $balance) {
+                    throw new InsufficientCreditsException(Resources::GetInstance()->GetString(
+                        key: 'CreditsRule',
+                        args: [$required, $balance]
+                    ));
+                }
+
+                $this->InsertSeries(reservationSeries: $series, lockedCreditAdjustment: $required);
+                foreach ($instances as $instance) {
+                    (new InstanceAddedEventCommand(
+                        instance: $instance,
+                        series: $series,
+                        creditsRequired: $requiredCredits[$instance->ReferenceNumber()]
+                    ))->Execute($database);
+                }
+
+                foreach ($series->AddedAttachments() as $attachment) {
+                    $fileId = $this->InsertReservationAttachment($attachment);
+                    $fileName = $fileId . '.' . $attachment->FileExtension();
+                    $path = $fileSystem->GetReservationAttachmentsPath();
+                    $attachmentWrites[] = [$attachment, $fileId, $path . $fileName];
+                    if (!$fileSystem->Save(path: $path, fileName: $fileName, fileContents: $attachment->FileContents())) {
+                        throw new RuntimeException('Could not save reservation attachment.');
+                    }
+                }
+            });
+        } catch (Throwable $exception) {
+            $series->WithSeriesId($originalSeriesId);
+            // Rolling back the attachment rows does not remove any files already written.
+            foreach ($attachmentWrites as [, , $path]) {
+                try {
+                    if ($fileSystem->Exists($path)) {
+                        $fileSystem->RemoveFile($path);
+                    }
+                } catch (Throwable $cleanupError) {
+                    Log::Error('Could not remove rolled-back reservation attachment: %s', $cleanupError->getMessage());
+                }
+            }
+            throw $exception;
+        }
+
+        foreach ($attachmentWrites as [$attachment, $fileId]) {
+            $attachment->WithFileId($fileId);
         }
     }
 
@@ -94,7 +166,10 @@ class ReservationRepository implements IReservationRepository
             $database->Transaction(function () use ($reservationSeries, $removedInstances, $writtenInstances, $branchInstances, $wholeSeries): void {
                 $ownerId = (int)$reservationSeries->UserId();
                 $originalOwnerId = (int)$reservationSeries->OriginalUserId();
-                $balances = $this->LockCreditOwners([$originalOwnerId, $ownerId]);
+                $balances = $this->LockUsersForReservationWrite(
+                    ownerIds: [$originalOwnerId, $ownerId],
+                    instances: $writtenInstances
+                );
                 [$refundableCredits, $lockedAt] = $this->LockAffectedInstances(
                     series: $reservationSeries,
                     instances: [...($wholeSeries ? $reservationSeries->_Instances() : $writtenInstances), ...$removedInstances],
@@ -152,6 +227,21 @@ class ReservationRepository implements IReservationRepository
                 (new AttachmentRemovedCommand($event))->Execute($database);
             }
         }
+    }
+
+    /**
+     * @param int[] $ownerIds
+     * @param Reservation[] $instances
+     * @return array<int, float>
+     */
+    private function LockUsersForReservationWrite(array $ownerIds, array $instances): array
+    {
+        $userIds = $ownerIds;
+        // Foreign-key checks lock participants and invitees. Take those locks in the same order as the owners.
+        foreach ($instances as $instance) {
+            $userIds = array_merge($userIds, $instance->AddedParticipants(), $instance->AddedInvitees());
+        }
+        return $this->LockCreditOwners(array_map(callback: 'intval', array: $userIds));
     }
 
     /**
@@ -729,14 +819,7 @@ class ReservationRepository implements IReservationRepository
      */
     public function AddReservationAttachment(ReservationAttachment $attachmentFile)
     {
-        $command = new AddReservationAttachmentCommand(
-            $attachmentFile->FileName(),
-            $attachmentFile->FileType(),
-            $attachmentFile->FileSize(),
-            $attachmentFile->FileExtension(),
-            $attachmentFile->SeriesId()
-        );
-        $id = ServiceLocator::GetDatabase()->ExecuteInsert($command);
+        $id = $this->InsertReservationAttachment($attachmentFile);
         $extension = $attachmentFile->FileExtension();
         $attachmentFile->WithFileId($id);
 
@@ -744,6 +827,18 @@ class ReservationRepository implements IReservationRepository
         $fileSystem->Save($fileSystem->GetReservationAttachmentsPath(), "$id.$extension", $attachmentFile->FileContents());
 
         return $id;
+    }
+
+    private function InsertReservationAttachment(ReservationAttachment $attachment)
+    {
+        $command = new AddReservationAttachmentCommand(
+            fileName: $attachment->FileName(),
+            fileType: $attachment->FileType(),
+            fileSize: $attachment->FileSize(),
+            fileExtension: $attachment->FileExtension(),
+            seriesId: $attachment->SeriesId()
+        );
+        return ServiceLocator::GetDatabase()->ExecuteInsert($command);
     }
 
     /**

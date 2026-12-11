@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use LibreBooking\Domain\Reservation\InsufficientCreditsException;
 use PHPUnit\Framework\Attributes\DataProvider;
 
 require_once(__DIR__ . '/DatabaseTestCase.php');
@@ -73,6 +74,232 @@ class ReservationCreditDatabaseTest extends DatabaseTestCase
         }
         ServiceLocator::SetDatabase(new FakeDatabase());
         parent::tearDown();
+    }
+
+    public function testTwoValidatedBookingsCannotSpendTheSameCredit(): void
+    {
+        $this->resource->SetCreditsPerSlot(9);
+        $this->book(owner: $this->owner, duration: $this->slot(day: self::FIRST, hour: 12), repeat: new RepeatNone());
+        $this->resource->SetCreditsPerSlot(1);
+        $first = $this->newBooking(owner: $this->owner, duration: $this->slot(day: self::SECOND, hour: 12), repeat: new RepeatNone());
+        $second = $this->newBooking(owner: $this->owner, duration: $this->slot(day: self::THIRD, hour: 12), repeat: new RepeatNone());
+        $rule = new CreditsRule(userRepository: new UserRepository(), user: $this->owner);
+        $this->assertTrue($rule->Validate(reservationSeries: $first, retryParameters: [])->IsValid());
+        $this->assertTrue($rule->Validate(reservationSeries: $second, retryParameters: [])->IsValid());
+
+        $this->reservations->Add($first);
+        try {
+            $this->reservations->Add($second);
+            $this->fail('The second validated booking spent the last credit again.');
+        } catch (InsufficientCreditsException) {
+            $this->assertNull($second->SeriesId());
+        }
+
+        $this->assertNotNull($this->reservations->LoadByReferenceNumber($first->CurrentInstance()->ReferenceNumber()));
+        $this->assertNull($this->reservations->LoadByReferenceNumber($second->CurrentInstance()->ReferenceNumber()));
+        $this->assertBalance(owner: $this->owner, balance: 0.0, adjustments: 2);
+    }
+
+    /** @return array<string, array{bool}> */
+    public static function paidSaveOperations(): array
+    {
+        return ['create' => [false], 'update' => [true]];
+    }
+
+    #[DataProvider('paidSaveOperations')]
+    public function testPaidSaveLocksReferencedUsersBeforeWritingReservations(bool $update): void
+    {
+        // Use a lower ID for the invitee so reciprocal bookings need the same lock order.
+        $invitee = $this->owner;
+        $owner = $this->createUser();
+        $participant = $this->createUser();
+        $duration = $this->slot(day: self::FIRST, hour: 12);
+        if ($update) {
+            $booked = $this->book(owner: $owner, duration: $duration, repeat: new RepeatNone());
+            $series = $this->reservations->LoadByReferenceNumber($booked->CurrentInstance()->ReferenceNumber());
+            $series->ApplyChangesTo(SeriesUpdateScope::FullSeries);
+            $series->Update(
+                userId: $owner->UserId,
+                resource: $this->resource,
+                title: $series->Title(),
+                description: $series->Description(),
+                updatedBy: $owner
+            );
+        } else {
+            $series = $this->newBooking(owner: $owner, duration: $duration, repeat: new RepeatNone());
+        }
+        $series->ChangeInvitees([$invitee->UserId]);
+        $series->ChangeParticipants([$participant->UserId]);
+
+        $database = new class (
+            connection: $this->database->Connection,
+            observer: $this->realDatabase(),
+            userIds: [(int)$invitee->UserId, (int)$owner->UserId, (int)$participant->UserId]
+        ) extends Database {
+            public ?int $unlockedUserRows = null;
+
+            /** @param int[] $userIds */
+            public function __construct(IDbConnection $connection, private readonly Database $observer, private readonly array $userIds)
+            {
+                parent::__construct($connection);
+            }
+
+            public function ExecuteInsert(ISqlCommand $command)
+            {
+                if ($command instanceof AddReservationSeriesCommand) {
+                    $this->observeUserLocks();
+                }
+                return parent::ExecuteInsert($command);
+            }
+
+            public function Query(ISqlCommand $command)
+            {
+                if ($command instanceof LockReservationInstancesCommand) {
+                    $this->observeUserLocks();
+                }
+                return parent::Query($command);
+            }
+
+            private function observeUserLocks(): void
+            {
+                $this->observer->Transaction(function (): void {
+                    $ids = implode(separator: ',', array: $this->userIds);
+                    $reader = $this->observer->Query(new AdHocCommand(
+                        "SELECT user_id FROM users WHERE user_id IN ($ids) FOR UPDATE SKIP LOCKED"
+                    ));
+                    $this->unlockedUserRows = $reader->NumRows();
+                    $reader->Free();
+                });
+            }
+        };
+        ServiceLocator::SetDatabase($database);
+        try {
+            if ($series instanceof ExistingReservationSeries) {
+                $this->reservations->Update($series);
+            } else {
+                $this->reservations->Add($series);
+            }
+        } finally {
+            ServiceLocator::SetDatabase($this->database);
+        }
+
+        $this->assertSame(0, $database->unlockedUserRows);
+        $this->assertBalance(owner: $owner, balance: 9.0, adjustments: 1);
+        $this->assertBalance(owner: $invitee, balance: 10.0, adjustments: 0);
+        $this->assertBalance(owner: $participant, balance: 10.0, adjustments: 0);
+    }
+
+    public function testInstanceWriteFailureRollsBackTheBookingAndDebit(): void
+    {
+        $duration = $this->slot(day: self::FIRST, hour: 12);
+        $series = $this->newBooking(
+            owner: $this->owner,
+            duration: $duration,
+            repeat: new RepeatWeekly(
+                interval: 1,
+                terminationDate: Date::Parse(dateString: self::SECOND, timezone: self::TIMEZONE)->AddDays(1),
+                daysOfWeek: []
+            )
+        );
+        $references = array_map(
+            callback: static fn (Reservation $instance): string => $instance->ReferenceNumber(),
+            array: $series->Instances()
+        );
+        $this->assertCount(2, $references);
+        $failingDatabase = new class ($this->database->Connection) extends Database {
+            private int $instances = 0;
+
+            public function ExecuteInsert(ISqlCommand $command)
+            {
+                if ($command instanceof AddReservationCommand && ++$this->instances === 2) {
+                    throw new RuntimeException('Injected instance write failure');
+                }
+                return parent::ExecuteInsert($command);
+            }
+        };
+        ServiceLocator::SetDatabase($failingDatabase);
+        try {
+            $this->reservations->Add($series);
+            $this->fail('Expected the second instance write to fail.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Injected instance write failure', $exception->getMessage());
+        } finally {
+            ServiceLocator::SetDatabase($this->database);
+        }
+
+        $this->assertNull($series->SeriesId());
+        foreach ($references as $reference) {
+            $this->assertNull($this->reservations->LoadByReferenceNumber($reference));
+        }
+        $this->assertBalance(owner: $this->owner, balance: 10.0, adjustments: 0);
+        $this->reservations->Add($series);
+        foreach ($references as $reference) {
+            $this->assertNotNull($this->reservations->LoadByReferenceNumber($reference));
+        }
+        $this->assertBalance(owner: $this->owner, balance: 8.0, adjustments: 1);
+    }
+
+    public function testAttachmentWriteFailureRollsBackTheBookingAndEarlierAttachment(): void
+    {
+        $series = $this->newBooking(owner: $this->owner, duration: $this->slot(day: self::FIRST, hour: 12), repeat: new RepeatNone());
+        $firstAttachment = ReservationAttachment::Create(
+            fileName: 'first.txt',
+            fileType: 'text/plain',
+            fileSize: 1,
+            fileContent: 'a',
+            fileExtension: 'txt',
+            seriesId: 0
+        );
+        $series->AddAttachment($firstAttachment);
+        $series->AddAttachment(ReservationAttachment::Create(
+            fileName: 'second.txt',
+            fileType: 'text/plain',
+            fileSize: 1,
+            fileContent: 'b',
+            fileExtension: 'txt',
+            seriesId: 0
+        ));
+        $fileSystem = $this->createMock(\Booked\IFileSystem::class);
+        $fileSystem->method('GetReservationAttachmentsPath')->willReturn('synthetic/');
+        $storedPaths = [];
+        $fileSystem->method('Save')->willReturnCallback(
+            static function (string $path, string $name, string $content) use (&$storedPaths): bool {
+                if ($content === 'b') {
+                    return false;
+                }
+                $storedPaths[] = $path . $name;
+                return true;
+            }
+        );
+        $fileSystem->method('Exists')->willReturnCallback(
+            static function (string $path) use (&$storedPaths): bool {
+                return in_array(needle: $path, haystack: $storedPaths, strict: true);
+            }
+        );
+        $fileSystem->expects($this->once())->method('RemoveFile')->willReturnCallback(
+            function (string $path) use (&$storedPaths): bool {
+                $this->assertSame([$path], $storedPaths);
+                $storedPaths = [];
+                return true;
+            }
+        );
+        ServiceLocator::SetFileSystem($fileSystem);
+        try {
+            $this->reservations->Add($series);
+            $this->fail('Expected the second attachment write to fail.');
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Could not save reservation attachment.', $exception->getMessage());
+        } finally {
+            ServiceLocator::SetFileSystem($this->fileSystem);
+        }
+
+        $this->assertNull($series->SeriesId());
+        $this->assertNull($firstAttachment->FileId());
+        $this->assertNull($this->reservations->LoadByReferenceNumber($series->CurrentInstance()->ReferenceNumber()));
+        $this->assertBalance(owner: $this->owner, balance: 10.0, adjustments: 0);
+        $this->reservations->Add($series);
+        $this->assertNotNull($firstAttachment->FileId());
+        $this->assertBalance(owner: $this->owner, balance: 9.0, adjustments: 1);
     }
 
     /** @return array<string, array{string, ?string}> */
@@ -848,6 +1075,13 @@ class ReservationCreditDatabaseTest extends DatabaseTestCase
 
     private function book(UserSession $owner, DateRange $duration, IRepeatOptions $repeat): ReservationSeries
     {
+        $series = $this->newBooking(owner: $owner, duration: $duration, repeat: $repeat);
+        $this->reservations->Add($series);
+        return $series;
+    }
+
+    private function newBooking(UserSession $owner, DateRange $duration, IRepeatOptions $repeat): ReservationSeries
+    {
         $series = ReservationSeries::Create(
             userId: $owner->UserId,
             resource: $this->resource,
@@ -858,7 +1092,6 @@ class ReservationCreditDatabaseTest extends DatabaseTestCase
             bookedBy: $owner
         );
         $series->CalculateCredits($this->layout);
-        $this->reservations->Add($series);
         return $series;
     }
 
