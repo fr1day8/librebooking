@@ -2,6 +2,9 @@
 
 class Database
 {
+    /** @var WeakMap<IDbConnection, list<callable(bool): void>>|null */
+    private static ?WeakMap $transactions = null;
+
     /**
      * @var IDbConnection
      */
@@ -10,6 +13,63 @@ class Database
     public function __construct(IDbConnection $dbConnection)
     {
         $this->Connection = $dbConnection;
+    }
+
+    public function Transaction(callable $action): void
+    {
+        $connection = $this->Connection;
+        $transactions = self::$transactions ??= new WeakMap();
+        if (isset($transactions[$connection])) {
+            throw new LogicException('A database transaction is already active.');
+        }
+
+        $connection->Connect();
+        $transactions[$connection] = [];
+        $committed = false;
+        try {
+            $connection->Execute(new AdHocCommand('START TRANSACTION'));
+            $action();
+            // A lost COMMIT response leaves the outcome unknown. Never run
+            // destructive commit or rollback callbacks in that case.
+            $committed = null;
+            $connection->Execute(new AdHocCommand('COMMIT'));
+            $committed = true;
+        } finally {
+            $callbacks = $committed === null ? [] : $transactions[$connection];
+            unset($transactions[$connection]);
+            // Disconnecting also rolls back an uncommitted transaction after an error.
+            $connection->Disconnect();
+            // Undo dependent writes in reverse order, including repeated series splits.
+            foreach ($committed === false ? array_reverse($callbacks) : $callbacks as $callback) {
+                try {
+                    $callback($committed === true);
+                } catch (Throwable $error) {
+                    Log::Error('Transaction cleanup failed: %s', $error);
+                }
+            }
+        }
+    }
+
+    /** @param callable(bool): void $callback Receives true after commit, false after rollback. */
+    public function AfterTransaction(callable $callback): void
+    {
+        if ($this->IsInTransaction()) {
+            self::$transactions[$this->Connection][] = $callback;
+        } else {
+            $callback(true);
+        }
+    }
+
+    public function IsInTransaction(): bool
+    {
+        return $this->Connection !== null && isset(self::$transactions[$this->Connection]);
+    }
+
+    private function DisconnectAfterCommand(): void
+    {
+        if (!$this->IsInTransaction()) {
+            $this->Connection->Disconnect();
+        }
     }
 
     /**
@@ -25,7 +85,7 @@ class Database
         //Log::Debug('Database::Query %s', $command->GetQuery());
 
         $reader = $this->Connection->Query($command);
-        $this->Connection->Disconnect();
+        $this->DisconnectAfterCommand();
 
         return $reader;
     }
@@ -43,7 +103,7 @@ class Database
         //Log::Debug('Database::LimitQuery %s', $command->GetQuery());
 
         $reader = $this->Connection->LimitQuery($command, $limit, $offset);
-        $this->Connection->Disconnect();
+        $this->DisconnectAfterCommand();
 
         return $reader;
     }
@@ -60,8 +120,11 @@ class Database
 
         //Log::Debug('Database::Execute %s', $command->GetQuery());
 
-        $this->Connection->Execute($command);
-        $this->Connection->Disconnect();
+        try {
+            $this->Connection->Execute($command);
+        } finally {
+            $this->DisconnectAfterCommand();
+        }
     }
 
     /**
@@ -79,7 +142,7 @@ class Database
         try {
             return $this->Connection->ExecuteAffectedRows($command);
         } finally {
-            $this->Connection->Disconnect();
+            $this->DisconnectAfterCommand();
         }
     }
 
@@ -97,7 +160,7 @@ class Database
 
         $this->Connection->Execute($command);
         $insertedId = $this->Connection->GetLastInsertId();
-        $this->Connection->Disconnect();
+        $this->DisconnectAfterCommand();
 
         return $insertedId;
     }

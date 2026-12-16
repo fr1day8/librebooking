@@ -9,6 +9,30 @@ class DatabaseTest extends TestBase
 {
     public $db = null;
 
+    public function testFakeDatabaseUsesTransactionStateAndRollbackCallbacks(): void
+    {
+        $database = new FakeDatabase();
+        $outcome = new class () {
+            public ?bool $committed = null;
+        };
+        try {
+            $database->Transaction(function () use ($database, $outcome): void {
+                $this->assertTrue($database->IsInTransaction());
+                $database->AfterTransaction(static function (bool $committed) use ($outcome): void {
+                    $outcome->committed = $committed;
+                });
+                $this->assertNull($outcome->committed);
+                $database->Transaction(static function (): void {
+                    throw new RuntimeException('Nested transactions must be rejected.');
+                });
+            });
+        } catch (LogicException $exception) {
+            $this->assertSame('A database transaction is already active.', $exception->getMessage());
+        }
+        $this->assertFalse($outcome->committed);
+        $this->assertFalse($database->IsInTransaction());
+    }
+
     public function testParameterStoresCorrectParamNameAndValue()
     {
         $name = '@paramName';

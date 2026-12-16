@@ -22,6 +22,7 @@ class FakeDatabase extends Database
 
     public function __construct()
     {
+        parent::__construct(new FakeDBConnection());
         $this->readcount = 0;
         $this->executeInsertCount = 0;
         $this->executeAffectedRowsCount = 0;

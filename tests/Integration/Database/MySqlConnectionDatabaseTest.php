@@ -85,6 +85,100 @@ class MySqlConnectionDatabaseTest extends DatabaseTestCase
         $this->assertSame(2, $this->rowCount(), 'The database should still be usable after a failed statement');
     }
 
+    public function testExecuteReportsALaterStatementFailureAndRollsBack(): void
+    {
+        $command = new class ('START TRANSACTION; DELETE FROM `' . self::TABLE . '`;
+            DELETE FROM `no_such_table_for_integration_test`; COMMIT') extends AdHocCommand {
+            public function IsMultiQuery()
+            {
+                return true;
+            }
+        };
+        $reportMode = (new mysqli_driver())->report_mode;
+        mysqli_report(MYSQLI_REPORT_OFF);
+        try {
+            $this->database->Execute($command);
+            $this->fail('Expected an exception from the later statement');
+        } catch (Exception $exception) {
+            $this->assertStringContainsString('no_such_table_for_integration_test', $exception->getMessage());
+        } finally {
+            mysqli_report($reportMode);
+        }
+
+        $this->assertSame(2, $this->rowCount());
+    }
+
+    public function testCallbacksFollowTheConnectionAndOnlyRunAfterItsTransactionEnds(): void
+    {
+        $other = new Database($this->database->Connection);
+        $outcomes = new class () {
+            /** @var list<bool> */
+            public array $values = [];
+        };
+        $callback = static function (bool $committed) use ($outcomes): void {
+            $outcomes->values[] = $committed;
+        };
+        try {
+            $this->database->Transaction(function () use ($other, $callback, $outcomes): void {
+                $other->AfterTransaction($callback);
+                $this->assertSame([], $outcomes->values);
+                throw new RuntimeException('Roll back');
+            });
+        } catch (RuntimeException $exception) {
+            $this->assertSame('Roll back', $exception->getMessage());
+        }
+        $this->assertSame([false], $outcomes->values);
+        $this->database->Transaction(function () use ($callback): void {
+            $this->database->AfterTransaction($callback);
+        });
+        $this->assertSame([false, true], $outcomes->values);
+    }
+
+    public function testLostCommitReplyDoesNotRunDestructiveCleanup(): void
+    {
+        $connection = new class () extends FakeDBConnection {
+            public function Execute(ISqlCommand $command): void
+            {
+                if (str_starts_with($command->GetQuery(), 'COMMIT')) {
+                    throw new RuntimeException('Lost commit reply');
+                }
+            }
+        };
+        $database = new Database($connection);
+        $cleaned = false;
+        try {
+            $database->Transaction(static function () use ($database, &$cleaned): void {
+                $database->AfterTransaction(static function (bool $committed) use (&$cleaned): void {
+                    $cleaned = true;
+                });
+            });
+            $this->fail('The connection failure must be reported.');
+        } catch (RuntimeException $error) {
+            $this->assertSame('Lost commit reply', $error->getMessage());
+        }
+        $this->assertFalse($cleaned);
+        $this->assertFalse($database->IsInTransaction());
+    }
+
+    public function testAnotherWrapperCannotStartATransactionOnTheSameConnection(): void
+    {
+        $other = new Database(dbConnection: $this->database->Connection);
+
+        try {
+            $this->database->Transaction(function () use ($other): void {
+                $this->database->Execute(new AdHocCommand('DELETE FROM `' . self::TABLE . '` WHERE `id` = 1'));
+                $other->Transaction(function (): void {
+                    $this->fail('A second transaction must not run on the same connection.');
+                });
+            });
+            $this->fail('Expected the nested transaction to be rejected.');
+        } catch (LogicException $exception) {
+            $this->assertSame('A database transaction is already active.', $exception->getMessage());
+        }
+
+        $this->assertSame(2, $this->rowCount(), 'The outer transaction must still be able to roll back.');
+    }
+
     /**
      * @param array<string, int|string> $parameters
      */
